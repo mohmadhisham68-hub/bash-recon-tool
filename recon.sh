@@ -42,7 +42,7 @@ usage() {
   echo "  -w    WHOIS lookup"
   echo "  -d    DNS enumeration"
   echo "  -i    IP geolocation"
-  echo "  -a    Run all modules"
+  echo "  -a    Run all modules (port, whois, dns, geo)"
   echo "  -o    Save output to file (e.g. -o report.txt)"
   echo ""
   echo -e "${BOLD}Examples:${NC}"
@@ -77,14 +77,29 @@ log() {
   fi
 }
 
+# ── VALIDATE TARGET ──────────────────────────────────────────
+validate_target() {
+  if [ -z "$TARGET" ]; then
+    echo -e "${RED}[!] No target specified.${NC}"
+    usage
+  fi
+  # Remove any leading/trailing spaces and reject dangerous characters
+  TARGET=$(echo "$TARGET" | xargs)
+  if [[ "$TARGET" =~ [;&|`\$] ]]; then
+    echo -e "${RED}[!] Invalid target: contains shell metacharacters.${NC}"
+    exit 1
+  fi
+}
+
 # ── MODULE 1: PORT SCAN ──────────────────────────────────────
 run_port_scan() {
   log "\n${CYAN}${BOLD}[+] PORT SCAN — $TARGET${NC}"
   log "─────────────────────────────────────────"
   log "${YELLOW}[*] Running Nmap quick scan (top 1000 ports)...${NC}"
 
+  # Use -Pn to treat host as online (avoid ICMP block) and -T4 for speed
   local result
-  result=$(nmap -sV --open -T4 "$TARGET" 2>/dev/null)
+  result=$(nmap -sV --open -T4 -Pn "$TARGET" 2>/dev/null)
 
   if echo "$result" | grep -q "open"; then
     log "${GREEN}[✓] Open ports found:${NC}"
@@ -116,7 +131,7 @@ run_whois() {
   local result
   result=$(whois "$TARGET" 2>/dev/null)
 
-  # Extract key fields
+  # Extract key fields (common patterns, may vary by TLD)
   local fields=("Registrar:" "Registrant" "Creation Date:" "Updated Date:" "Expiry Date:" "Name Server:" "Country:")
   for field in "${fields[@]}"; do
     local value
@@ -163,23 +178,38 @@ run_dns() {
   if [ -n "$ns" ]; then
     local axfr
     axfr=$(dig AXFR "$TARGET" @"$ns" 2>/dev/null)
-    if echo "$axfr" | grep -q "Transfer failed"; then
-      log "  ${RED}[✗] Zone transfer blocked (good security practice)${NC}"
-    else
+    # Check if we received actual DNS records (e.g., contains the target domain)
+    if echo "$axfr" | grep -E "^$TARGET\.[[:space:]]+" >/dev/null 2>&1; then
       log "  ${RED}[⚠]  Zone transfer SUCCEEDED — serious misconfiguration!${NC}"
       log "$axfr"
+    else
+      log "  ${GREEN}[✓] Zone transfer blocked (good security practice)${NC}"
     fi
+  else
+    log "  ${YELLOW}[!] No NS record found for $TARGET, cannot test AXFR.${NC}"
   fi
 }
 
-# ── MODULE 4: IP GEOLOCATION ─────────────────────────────────
+# ── MODULE 4: IP GEOLOCATION (resolves domain first) ─────────
 run_geoip() {
   log "\n${CYAN}${BOLD}[+] IP GEOLOCATION — $TARGET${NC}"
   log "─────────────────────────────────────────"
-  log "${YELLOW}[*] Querying ip-api.com...${NC}"
 
+  # If target is a domain, resolve to IP first
+  local ip="$TARGET"
+  if [[ ! "$TARGET" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    log "${YELLOW}[*] Resolving domain to IP address...${NC}"
+    ip=$(dig +short "$TARGET" A | head -1)
+    if [ -z "$ip" ]; then
+      log "  ${RED}[!] Could not resolve domain $TARGET.${NC}"
+      return
+    fi
+    log "  ${GREEN}→ Resolved IP: $ip${NC}"
+  fi
+
+  log "${YELLOW}[*] Querying ip-api.com for $ip...${NC}"
   local result
-  result=$(curl -s "http://ip-api.com/json/$TARGET" 2>/dev/null)
+  result=$(curl -s "http://ip-api.com/json/$ip" 2>/dev/null)
 
   if echo "$result" | grep -q '"status":"success"'; then
     local fields=("country" "regionName" "city" "isp" "org" "as")
@@ -191,39 +221,8 @@ run_geoip() {
       fi
     done
   else
-    log "  ${RED}[!] Geolocation lookup failed for $TARGET${NC}"
+    log "  ${RED}[!] Geolocation lookup failed for $ip${NC}"
   fi
-}
-
-# ── EXTRACT SUSPICIOUS IPs FROM AUTH LOG ─────────────────────
-extract_suspicious_ips() {
-  log "\n${CYAN}${BOLD}[+] SUSPICIOUS IP EXTRACTOR — Auth Log Analysis${NC}"
-  log "─────────────────────────────────────────"
-
-  local logfile="/var/log/auth.log"
-  if [ ! -f "$logfile" ]; then
-    logfile="/var/log/secure"
-  fi
-
-  if [ ! -f "$logfile" ]; then
-    log "${RED}[!] No auth log found at /var/log/auth.log or /var/log/secure${NC}"
-    return
-  fi
-
-  log "${YELLOW}[*] Scanning $logfile for brute force attempts...${NC}"
-
-  # Count failed logins per IP
-  local threshold=5
-  grep "Failed password" "$logfile" 2>/dev/null \
-    | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
-    | sort | uniq -c | sort -rn \
-    | while read -r count ip; do
-        if [ "$count" -ge "$threshold" ]; then
-          log "  ${RED}[⚠]  $ip — $count failed login attempts (MITRE T1110: Brute Force)${NC}"
-        fi
-      done
-
-  log "${GREEN}[✓] IP extraction complete. IPs with 5+ failures flagged.${NC}"
 }
 
 # ── SUMMARY REPORT ───────────────────────────────────────────
@@ -238,7 +237,7 @@ print_summary() {
   log "\n${YELLOW}[*] Always ensure you have written authorisation before testing any target.${NC}\n"
 }
 
-# ── ARGUMENT PARSING ─────────────────────────────────────────
+# ── ARGUMENT PARSING (FIXED) ─────────────────────────────────
 [ $# -lt 1 ] && usage
 
 TARGET="$1"
@@ -250,7 +249,8 @@ RUN_DNS=false
 RUN_GEO=false
 RUN_ALL=false
 
-while getopts "pwdiао:a" opt; do
+# Correct getopts: letters only, colon after 'o' to indicate argument
+while getopts "pwdi o:a" opt; do
   case $opt in
     p) RUN_PORT=true ;;
     w) RUN_WHOIS=true ;;
@@ -265,6 +265,7 @@ done
 # ── MAIN ─────────────────────────────────────────────────────
 banner
 check_deps
+validate_target
 
 if [ -n "$OUTPUT_FILE" ]; then
   echo "Recon Report — $TARGET — $(date)" > "$OUTPUT_FILE"
@@ -276,7 +277,6 @@ if $RUN_ALL; then
   run_whois
   run_dns
   run_geoip
-  extract_suspicious_ips
 else
   $RUN_PORT  && run_port_scan
   $RUN_WHOIS && run_whois
